@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Captured media (keep the folders themselves)
+output/photos/*
+output/recordings/*
+!output/photos/.gitkeep
+!output/recordings/.gitkeep
+
+# Logs
+*.log
