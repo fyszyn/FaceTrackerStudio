@@ -1,18 +1,13 @@
 """Entry point for FaceTracker Studio: wires backend modules into the dashboard."""
 from __future__ import annotations
 
-from gui import theme
 from gui.dashboard import Dashboard
 from modules import Camera, FaceDetector
 
 
 def main() -> None:
     """Create the backend modules and launch the dashboard."""
-    camera = Camera(
-        index=0,
-        width=theme.PREVIEW_WIDTH,
-        height=theme.PREVIEW_HEIGHT,
-    )
+    camera = Camera(index=0)
     try:
         detector = FaceDetector()
     except Exception:

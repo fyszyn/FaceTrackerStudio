@@ -1,6 +1,6 @@
 """Backend modules for FaceTracker Studio."""
 
-from .camera import Camera
+from .camera import Camera, list_available_cameras
 from .face_detection import FaceDetector
 from .file_manager import (
     OUTPUT_DIR,
@@ -15,6 +15,7 @@ from .video_recording import VideoRecorder, is_recording
 
 __all__ = [
     "Camera",
+    "list_available_cameras",
     "FaceDetector",
     "VideoRecorder",
     "OUTPUT_DIR",

@@ -5,6 +5,10 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Optional
 
+from PIL import Image, ImageDraw, ImageFilter
+
+from .liquid_glass_button import LiquidGlassButton
+
 # Core palette -----------------------------------------------------------------
 BG = "#111827"
 PANEL = "#1F2937"
@@ -29,13 +33,19 @@ DISABLED_BG = "#273244"
 DISABLED_FG = "#6B7280"
 SUCCESS = "#22C55E"
 
+# Liquid glass button defaults -------------------------------------------------
+GLASS_BLUR_RADIUS = 10.0
+GLASS_RADIUS = 16
+GLASS_BORDER = (255, 255, 255, 110)
+_GLASS_BACKDROP_CACHE: Image.Image | None = None
+
 # Layout -----------------------------------------------------------------------
 PREVIEW_WIDTH = 640
 PREVIEW_HEIGHT = 480
-WINDOW_WIDTH = 1100
-WINDOW_HEIGHT = 720
-WINDOW_MIN_WIDTH = 1070
-WINDOW_MIN_HEIGHT = 660
+WINDOW_WIDTH = 1140
+WINDOW_HEIGHT = 740
+WINDOW_MIN_WIDTH = 1110
+WINDOW_MIN_HEIGHT = 680
 
 # Fonts ------------------------------------------------------------------------
 FONT_FAMILY = "DejaVu Sans"
@@ -55,6 +65,19 @@ _BUTTON_PALETTES = {
     "record": (RECORD_RED, RED_HOVER, "#FFFFFF"),
     "stop": (STOP_BG, STOP_HOVER, "#FFFFFF"),
     "neutral": (NEUTRAL, NEUTRAL_HOVER, TEXT),
+}
+
+# Per-kind glass tints (semi-transparent) used by LiquidGlassButton.
+_GLASS_TINTS = {
+    # Neutral/utility: frosted white glass.
+    "neutral": ((255, 255, 255, 38), (255, 255, 255, 62), (255, 255, 255, 82)),
+    # Teal/blue actions: colored glass while keeping translucency.
+    "teal": ((20, 184, 166, 58), (20, 184, 166, 86), (20, 184, 166, 108)),
+    "blue": ((56, 189, 248, 58), (56, 189, 248, 86), (56, 189, 248, 108)),
+    # Recording actions: red glass.
+    "record": ((239, 68, 68, 62), (239, 68, 68, 92), (239, 68, 68, 115)),
+    # Stop: deeper red glass.
+    "stop": ((185, 28, 28, 78), (220, 38, 38, 105), (239, 68, 68, 128)),
 }
 
 
@@ -98,6 +121,48 @@ def make_section_label(parent: tk.Misc, text: str) -> tk.Label:
     )
 
 
+def _glass_backdrop() -> Image.Image:
+    """Return a cached abstract backdrop used behind glass buttons.
+
+    The glass effect needs an image to blur. For panel buttons we use a subtle
+    dark abstract gradient with soft color blooms so the blur/tint reads as
+    translucent glass instead of a flat color.
+    """
+    global _GLASS_BACKDROP_CACHE
+    if _GLASS_BACKDROP_CACHE is not None:
+        return _GLASS_BACKDROP_CACHE
+
+    w, h = 900, 700
+    top = (20, 34, 52, 255)
+    bottom = (10, 16, 28, 255)
+    img = Image.new("RGBA", (w, h), top)
+    draw = ImageDraw.Draw(img)
+    # Vertical gradient base
+    for y in range(h):
+        t = y / max(1, h - 1)
+        r = int(top[0] + (bottom[0] - top[0]) * t)
+        g = int(top[1] + (bottom[1] - top[1]) * t)
+        b = int(top[2] + (bottom[2] - top[2]) * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b, 255))
+
+    # Soft color blooms to make blur visible through the glass.
+    blobs = [
+        ((120, 90), 220, (56, 189, 248, 90)),
+        ((760, 120), 260, (20, 184, 166, 85)),
+        ((520, 520), 300, (99, 102, 241, 70)),
+        ((220, 560), 240, (239, 68, 68, 45)),
+        ((700, 560), 200, (255, 255, 255, 35)),
+    ]
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for (cx, cy), radius, color in blobs:
+        od.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=color)
+    overlay = overlay.filter(ImageFilter.GaussianBlur(radius=40))
+    img = Image.alpha_composite(img, overlay)
+    _GLASS_BACKDROP_CACHE = img
+    return img
+
+
 def make_button(
     parent: tk.Misc,
     text: str,
@@ -105,34 +170,55 @@ def make_button(
     *,
     kind: str = "neutral",
     width: Optional[int] = None,
-) -> tk.Button:
-    """Create a flat, dark-themed button with hover feedback."""
-    normal, hover, foreground = _BUTTON_PALETTES[kind]
-    button = tk.Button(
+    height: int = 42,
+    font: tuple = BUTTON_FONT,
+    radius: int = GLASS_RADIUS,
+    backdrop: Image.Image | str | Callable[[], Image.Image] | None = None,
+) -> LiquidGlassButton:
+    """Create a liquid-glass styled button.
+
+    Returns a LiquidGlassButton (tk.Canvas subclass) with a tk.Button-like API
+    (text/command/state/width/height configure + cget) so existing code can use it.
+    """
+    normal, _hover, foreground = _BUTTON_PALETTES.get(kind, _BUTTON_PALETTES["neutral"])
+    tints = _GLASS_TINTS.get(kind, _GLASS_TINTS["neutral"])
+    tint, hover_tint, press_tint = tints
+
+    # Approximate width from text when an explicit width isn't given.
+    # Tk "width" for buttons is in character units; convert roughly to pixels.
+    if width is None:
+        char_w = max(8, len(text) + 2)
+        px_width = max(110, char_w * 8)
+    else:
+        # Caller may pass character-ish width; treat small values as chars.
+        px_width = int(width) if int(width) > 40 else max(80, int(width) * 8)
+
+    button = LiquidGlassButton(
         parent,
         text=text,
         command=command,
-        bg=normal,
-        fg=foreground,
-        activebackground=hover,
-        activeforeground=foreground,
-        disabledforeground=DISABLED_FG,
-        relief="flat",
-        bd=0,
-        highlightthickness=0,
-        padx=14,
-        pady=9,
-        font=BUTTON_FONT,
+        width=px_width,
+        height=height,
+        corner_radius=radius,
+        font=font,
+        text_color=foreground if kind != "teal" and kind != "blue" else "#F9FAFB",
+        tint=tint,
+        hover_tint=hover_tint,
+        press_tint=press_tint,
+        border=GLASS_BORDER,
+        blur_radius=GLASS_BLUR_RADIUS,
+        backdrop=backdrop if backdrop is not None else _glass_backdrop(),
+        bg=PANEL,
         cursor="hand2",
-        anchor="center",
     )
-    if width is not None:
-        button.configure(width=width)
-    _bind_hover(button, normal, hover)
+    # Keep legacy attributes for any code that inspects them.
+    setattr(button, "_normal_bg", normal)
+    setattr(button, "_hover_bg", _hover)
     return button
 
 
 def _bind_hover(button: tk.Button, normal: str, hover: str) -> None:
+    """Legacy hover binder for plain tk.Button widgets (kept for compatibility)."""
     setattr(button, "_normal_bg", normal)
     setattr(button, "_hover_bg", hover)
 
@@ -148,8 +234,14 @@ def _bind_hover(button: tk.Button, normal: str, hover: str) -> None:
     button.bind("<Leave>", on_leave)
 
 
-def set_button_enabled(button: tk.Button, enabled: bool) -> None:
-    """Enable/disable a themed button while keeping its dark colours."""
+def set_button_enabled(button: tk.Misc, enabled: bool) -> None:
+    """Enable/disable a themed or glass button.
+
+    Supports both plain tk.Button widgets and LiquidGlassButton canvases.
+    """
+    if isinstance(button, LiquidGlassButton):
+        button.set_enabled(enabled)
+        return
     if enabled:
         button.configure(
             state="normal",

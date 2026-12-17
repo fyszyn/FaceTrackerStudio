@@ -99,6 +99,6 @@ FaceTrackerStudio/
 
 ## Notes
 
-- Capture resolution defaults to 640×480 (configurable via `gui/theme.py`).
+- The camera opens at its default resolution (no manual resolution selection). The live preview is scaled to fit the dashboard canvas.
 - The face detector needs an OpenCV build with `CascadeClassifier`; `opencv-contrib-python` is required because the plain `opencv-python` build lacks the Haar cascade API on some platforms.
 - If the camera is unavailable, the dashboard shows an offline state and retries the connection automatically.

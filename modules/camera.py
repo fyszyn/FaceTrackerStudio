@@ -7,6 +7,22 @@ import cv2
 import numpy as np
 
 
+def list_available_cameras(max_index: int = 10) -> list[int]:
+    """Return camera indexes that can be opened.
+
+    This probes indexes ``0..max_index`` and releases them immediately.
+    """
+    available: list[int] = []
+    for index in range(max_index + 1):
+        capture = cv2.VideoCapture(index)
+        try:
+            if capture.isOpened():
+                available.append(index)
+        finally:
+            capture.release()
+    return available
+
+
 class Camera:
     """A small, safe wrapper around ``cv2.VideoCapture``.
 
@@ -15,22 +31,13 @@ class Camera:
     index:
         Camera index understood by OpenCV (usually ``0`` for the default
         webcam).
-    width, height, fps:
-        Optional capture properties applied when the device is opened.  The
-        driver may ignore or adjust these values.
+    fps:
+        Optional capture frame-rate hint applied when the device is opened.
+        The driver may ignore or adjust this value.
     """
 
-    def __init__(
-        self,
-        index: int = 0,
-        *,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-        fps: Optional[float] = None,
-    ) -> None:
+    def __init__(self, index: int = 0, *, fps: Optional[float] = None) -> None:
         self.index = int(index)
-        self.width = width
-        self.height = height
         self.fps = fps
         self._capture: Optional[cv2.VideoCapture] = None
 
@@ -42,10 +49,6 @@ class Camera:
             capture.release()
             return False
 
-        if self.width is not None:
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
-        if self.height is not None:
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
         if self.fps is not None:
             capture.set(cv2.CAP_PROP_FPS, float(self.fps))
 

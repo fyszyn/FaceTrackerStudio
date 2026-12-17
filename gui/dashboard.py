@@ -4,16 +4,23 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 from typing import Optional
 
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from modules import Camera, FaceDetector, VideoRecorder, save_photo
+from modules import (
+    Camera,
+    FaceDetector,
+    VideoRecorder,
+    list_available_cameras,
+    save_photo,
+)
 from modules.file_manager import PHOTOS_DIR, RECORDINGS_DIR
 
 from . import theme
@@ -27,6 +34,8 @@ class Dashboard(tk.Tk):
     FRAME_INTERVAL_MS = 30
     RECONNECT_INTERVAL_MS = 2000
     MESSAGE_TIMEOUT_MS = 4000
+    RECORDING_TIMER_MS = 250
+    REC_BLINK_MS = 500
 
     def __init__(
         self,
@@ -41,15 +50,7 @@ class Dashboard(tk.Tk):
         self.minsize(theme.WINDOW_MIN_WIDTH, theme.WINDOW_MIN_HEIGHT)
         self._center_window(theme.WINDOW_WIDTH, theme.WINDOW_HEIGHT)
 
-        self.camera = (
-            camera
-            if camera is not None
-            else Camera(
-                index=0,
-                width=theme.PREVIEW_WIDTH,
-                height=theme.PREVIEW_HEIGHT,
-            )
-        )
+        self.camera = camera if camera is not None else Camera(index=0)
 
         self.detector: Optional[FaceDetector]
         self._detector_error: Optional[str] = None
@@ -74,29 +75,32 @@ class Dashboard(tk.Tk):
         self._after_id: Optional[str] = None
         self._reconnect_id: Optional[str] = None
         self._message_after_id: Optional[str] = None
+        self._record_timer_after_id: Optional[str] = None
+        self._rec_blink_after_id: Optional[str] = None
         self._closing = False
         self._camera_ok = False
         self._read_failures = 0
         self._face_count = 0
         self._gallery: Optional[GalleryWindow] = None
+        self._recording_started_at: Optional[float] = None
+        self._rec_blink_on = True
 
         self.detection_var = tk.BooleanVar(value=self.detector is not None)
+        self.preview_mode_var = tk.StringVar(value="tracked")
+        self.camera_var = tk.StringVar(value=f"Camera {self.camera.index}")
+        self._available_cameras: list[int] = [self.camera.index]
 
         self._build_ui()
+        self._refresh_camera_options()
         self._update_detection_status()
         self._refresh_controls()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if auto_start_camera:
-            if self.camera.is_open():
-                self._camera_ok = True
-                self._set_camera_status("Live", theme.ACCENT_TEAL)
-                self._set_message("Camera connected")
-                self._refresh_controls()
-            else:
-                self._connect_camera()
+            self._connect_camera()
         else:
             self._set_camera_status("Offline", theme.TEXT_MUTED)
+            self._display_placeholder("Camera is offline")
 
         self._schedule_frame()
 
@@ -222,11 +226,21 @@ class Dashboard(tk.Tk):
             state="hidden",
         )
 
+        self._face_count_overlay_id = self.preview.create_text(
+            theme.PREVIEW_WIDTH - 12,
+            12,
+            text="Faces: 0",
+            fill=theme.ACCENT_BLUE,
+            font=theme.SMALL_FONT,
+            anchor="ne",
+            state="hidden",
+        )
+
     def _build_controls(self, parent: tk.Misc) -> None:
         panel = tk.Frame(
             parent,
             bg=theme.PANEL,
-            width=340,
+            width=360,
             highlightbackground=theme.BORDER,
             highlightthickness=1,
         )
@@ -236,7 +250,30 @@ class Dashboard(tk.Tk):
         inner = tk.Frame(panel, bg=theme.PANEL)
         inner.pack(fill="both", expand=True, padx=16, pady=16)
 
-        theme.make_section_label(inner, "Capture").pack(fill="x")
+        theme.make_section_label(inner, "Camera").pack(fill="x")
+        camera_row = tk.Frame(inner, bg=theme.PANEL)
+        camera_row.pack(fill="x", pady=(8, 0))
+        camera_row.grid_columnconfigure(0, weight=1)
+
+        self.camera_combo = ttk.Combobox(
+            camera_row,
+            textvariable=self.camera_var,
+            state="readonly",
+            values=[f"Camera {i}" for i in self._available_cameras],
+            width=14,
+        )
+        self.camera_combo.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.camera_combo.bind("<<ComboboxSelected>>", self._on_camera_selected)
+        self.refresh_cameras_button = theme.make_button(
+            camera_row,
+            "Refresh",
+            self._refresh_camera_options,
+            kind="neutral",
+            height=40,
+        )
+        self.refresh_cameras_button.grid(row=0, column=1, sticky="e")
+
+        theme.make_section_label(inner, "Capture").pack(fill="x", pady=(18, 0))
         photo_row = tk.Frame(inner, bg=theme.PANEL)
         photo_row.pack(fill="x", pady=(8, 0))
         photo_row.grid_columnconfigure(0, weight=1)
@@ -247,6 +284,7 @@ class Dashboard(tk.Tk):
             "Original Photo",
             lambda: self._take_photo(False),
             kind="teal",
+            height=42,
         )
         self.original_photo_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.tracked_photo_button = theme.make_button(
@@ -254,6 +292,7 @@ class Dashboard(tk.Tk):
             "Tracked Photo",
             lambda: self._take_photo(True),
             kind="blue",
+            height=42,
         )
         self.tracked_photo_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
@@ -268,6 +307,7 @@ class Dashboard(tk.Tk):
             "Original Recording",
             lambda: self._start_recording(False),
             kind="record",
+            height=50,
         )
         self.original_recording_button.grid(
             row=0, column=0, sticky="ew", padx=(0, 4)
@@ -277,15 +317,26 @@ class Dashboard(tk.Tk):
             "Tracked Recording",
             lambda: self._start_recording(True),
             kind="record",
+            height=50,
         )
         self.tracked_recording_button.grid(
             row=0, column=1, sticky="ew", padx=(4, 0)
         )
 
         self.stop_recording_button = theme.make_button(
-            inner, "Stop Recording", self._stop_recording, kind="stop"
+            inner, "Stop Recording", self._stop_recording, kind="stop", height=44
         )
         self.stop_recording_button.pack(fill="x", pady=(8, 0))
+
+        self.recording_timer_label = tk.Label(
+            inner,
+            text="Timer: 00:00",
+            bg=theme.PANEL,
+            fg=theme.TEXT_MUTED,
+            font=theme.SMALL_FONT,
+            anchor="w",
+        )
+        self.recording_timer_label.pack(fill="x", pady=(6, 0))
 
         theme.make_section_label(inner, "Detection").pack(fill="x", pady=(22, 0))
         self.detection_toggle = tk.Checkbutton(
@@ -310,6 +361,27 @@ class Dashboard(tk.Tk):
         )
         self.detection_toggle.pack(fill="x", pady=(8, 0))
 
+        preview_row = tk.Frame(inner, bg=theme.PANEL)
+        preview_row.pack(fill="x", pady=(8, 0))
+        preview_row.grid_columnconfigure(1, weight=1)
+        tk.Label(
+            preview_row,
+            text="Preview",
+            bg=theme.PANEL,
+            fg=theme.TEXT_MUTED,
+            font=theme.SMALL_FONT,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.preview_mode_combo = ttk.Combobox(
+            preview_row,
+            textvariable=self.preview_mode_var,
+            state="readonly",
+            values=["tracked", "original"],
+            width=12,
+        )
+        self.preview_mode_combo.grid(row=0, column=1, sticky="ew")
+        self.preview_mode_combo.bind("<<ComboboxSelected>>", self._on_preview_mode_change)
+
         self.detection_hint = tk.Label(
             inner,
             text="Draw green boxes around detected faces",
@@ -323,7 +395,7 @@ class Dashboard(tk.Tk):
         self.detection_hint.pack(fill="x", pady=(6, 0))
 
         self.gallery_button = theme.make_button(
-            inner, "Open Gallery", self._open_gallery, kind="neutral"
+            inner, "Open Gallery", self._open_gallery, kind="neutral", height=42
         )
         self.gallery_button.pack(fill="x", side="bottom")
 
@@ -396,6 +468,23 @@ class Dashboard(tk.Tk):
         )
         self.recording_status_label.pack(side="left")
 
+        tk.Label(
+            indicators,
+            text="│",
+            bg=theme.PANEL,
+            fg=theme.BORDER,
+            font=theme.STATUS_FONT,
+        ).pack(side="left", padx=10)
+
+        self.recording_timer_status_label = tk.Label(
+            indicators,
+            text="00:00",
+            bg=theme.PANEL,
+            fg=theme.TEXT_MUTED,
+            font=theme.STATUS_FONT,
+        )
+        self.recording_timer_status_label.pack(side="left")
+
     # ----------------------------------------------------------------- preview
     def _schedule_frame(self) -> None:
         if not self._closing:
@@ -425,9 +514,11 @@ class Dashboard(tk.Tk):
         self._current_frame = raw_frame
 
         detector = self.detector
+        preview_tracked = self.preview_mode_var.get() == "tracked"
         should_detect = detector is not None and (
             self.detection_var.get()
             or (self.recorder is not None and self._recording_tracked)
+            or preview_tracked
         )
 
         faces: list[tuple[int, int, int, int]] = []
@@ -447,9 +538,10 @@ class Dashboard(tk.Tk):
                 self._set_message(f"Detection error: {exc}", error=True)
 
         self._tracked_frame = tracked_frame
-        self._face_count = len(faces)
+        self._face_count = len(faces) if should_detect else 0
 
-        display_frame = tracked_frame if should_detect else raw_frame
+        show_tracked_preview = should_detect and preview_tracked
+        display_frame = tracked_frame if show_tracked_preview else raw_frame
         self._display_frame(display_frame)
         self._update_detection_status()
 
@@ -495,7 +587,10 @@ class Dashboard(tk.Tk):
             self._preview_image_id, image=self._photo_image, state="normal"
         )
         self.preview.itemconfigure(self._preview_placeholder_id, state="hidden")
+        if self._camera_ok:
+            self._set_camera_status("Live", theme.ACCENT_TEAL)
         self._update_rec_overlay()
+        self._update_face_count_overlay()
 
     def _display_placeholder(self, text: str) -> None:
         self._photo_image = None
@@ -504,42 +599,90 @@ class Dashboard(tk.Tk):
             self._preview_placeholder_id, text=text, state="normal"
         )
         self._update_rec_overlay()
+        self._update_face_count_overlay()
 
     def _update_rec_overlay(self) -> None:
-        state = "normal" if self.recorder is not None else "hidden"
-        for item in (self._rec_rect_id, self._rec_dot_id, self._rec_text_id):
-            self.preview.itemconfigure(item, state=state)
+        visible = self.recorder is not None and self._rec_blink_on
+        badge_state = "normal" if self.recorder is not None else "hidden"
+        dot_state = "normal" if visible else "hidden"
+        self.preview.itemconfigure(self._rec_rect_id, state=badge_state)
+        self.preview.itemconfigure(self._rec_text_id, state=dot_state)
+        self.preview.itemconfigure(self._rec_dot_id, state=dot_state)
+
+    def _update_face_count_overlay(self) -> None:
+        if self._camera_ok and self.detector is not None and (
+            self.detection_var.get() or self.preview_mode_var.get() == "tracked"
+        ):
+            self.preview.itemconfigure(
+                self._face_count_overlay_id,
+                text=f"Faces: {self._face_count}",
+                state="normal",
+            )
+        else:
+            self.preview.itemconfigure(self._face_count_overlay_id, state="hidden")
 
     # ----------------------------------------------------------------- camera
-    def _connect_camera(self) -> None:
-        if self._closing:
-            return
+    def _cancel_reconnect(self) -> None:
+        if self._reconnect_id is not None:
+            try:
+                self.after_cancel(self._reconnect_id)
+            except tk.TclError:
+                pass
+            self._reconnect_id = None
 
+    def _connect_camera(self, *, allow_reconnect: bool = True) -> bool:
+        if self._closing:
+            return False
+
+        self._cancel_reconnect()
         if self.camera.is_open():
             self.camera.release()
 
+        # Keep the placeholder up until a real frame is drawn.  open() can
+        # succeed even when the chosen mode never produces frames.
+        self._display_placeholder("Connecting camera...")
         error_text = ""
         try:
             opened = self.camera.open()
+            if opened:
+                warmed = False
+                for _ in range(5):
+                    frame = self.camera.read()
+                    if frame is not None and getattr(frame, "size", 0) > 0:
+                        warmed = True
+                        break
+                    time.sleep(0.05)
+                if not warmed:
+                    opened = False
+                    error_text = "camera opened but produced no frames"
+                    try:
+                        self.camera.release()
+                    except Exception:
+                        pass
         except Exception as exc:
             opened = False
             error_text = str(exc)
+            try:
+                self.camera.release()
+            except Exception:
+                pass
 
         self._camera_ok = opened
         self._read_failures = 0
 
         if opened:
-            self._set_camera_status("Live", theme.ACCENT_TEAL)
-            self.preview.itemconfigure(self._preview_placeholder_id, state="hidden")
-            self._set_message("Camera connected")
+            self._set_camera_status("Connecting", theme.ACCENT_BLUE)
+            self._set_message("Camera connected; waiting for frame...")
         else:
             self._set_camera_status("Offline", theme.RECORD_RED)
             self._display_placeholder("Camera unavailable\nRetrying...")
             detail = f": {error_text}" if error_text else ""
             self._set_message(f"Camera unavailable{detail}; retrying...", error=True)
-            self._schedule_reconnect()
+            if allow_reconnect:
+                self._schedule_reconnect()
 
         self._refresh_controls()
+        return opened
 
     def _schedule_reconnect(self) -> None:
         if self._closing or self._reconnect_id is not None:
@@ -570,23 +713,132 @@ class Dashboard(tk.Tk):
             self._set_message(
                 "Recording stopped: camera disconnected", error=True
             )
-        else:
-            self._set_message("Camera disconnected; reconnecting...", error=True)
 
         self._current_frame = None
         self._tracked_frame = None
         self._face_count = 0
-        self._set_camera_status("Offline", theme.RECORD_RED)
-        self._display_placeholder("Camera disconnected\nReconnecting...")
         self._update_detection_status()
         self._refresh_controls()
+
+        self._set_camera_status("Offline", theme.RECORD_RED)
+        self._display_placeholder("Camera disconnected\nReconnecting...")
+        self._set_message("Camera disconnected; reconnecting...", error=True)
         self._schedule_reconnect()
 
     def _set_camera_status(self, text: str, color: str) -> None:
         self.camera_status.configure(text=f"● Camera: {text}", fg=color)
         self.preview_status.configure(text=text, fg=color)
 
+    def _refresh_camera_options(self) -> None:
+        try:
+            cameras = list_available_cameras(10)
+        except Exception:
+            cameras = []
+
+        if not cameras:
+            cameras = [self.camera.index]
+        if self.camera.index not in cameras:
+            cameras.insert(0, self.camera.index)
+
+        self._available_cameras = cameras
+        values = [f"Camera {index}" for index in cameras]
+        self.camera_combo.configure(values=values)
+        self.camera_var.set(f"Camera {self.camera.index}")
+
+    def _on_camera_selected(self, _event: object = None) -> None:
+        if self.recorder is not None:
+            self.camera_var.set(f"Camera {self.camera.index}")
+            self._set_message("Stop recording before switching camera", error=True)
+            return
+
+        selected = self.camera_var.get().strip()
+        try:
+            index = int(selected.rsplit(" ", 1)[-1])
+        except Exception:
+            self.camera_var.set(f"Camera {self.camera.index}")
+            return
+        if index == self.camera.index:
+            return
+
+        self.camera.index = index
+        self._camera_ok = False
+        self._read_failures = 0
+        self._current_frame = None
+        self._tracked_frame = None
+        self._face_count = 0
+        self._display_placeholder("Connecting camera...")
+        self._connect_camera()
+
     # ----------------------------------------------------------------- status
+    def _format_elapsed(self) -> str:
+        if self._recording_started_at is None:
+            return "00:00"
+        elapsed = max(0, int(time.monotonic() - self._recording_started_at))
+        minutes, seconds = divmod(elapsed, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
+
+    def _update_recording_timer_labels(self) -> None:
+        text = self._format_elapsed()
+        self.recording_timer_label.configure(text=f"Timer: {text}")
+        self.recording_timer_status_label.configure(text=text)
+
+    def _tick_recording_timer(self) -> None:
+        self._record_timer_after_id = None
+        if self._closing or self.recorder is None:
+            return
+        self._update_recording_timer_labels()
+        self._record_timer_after_id = self.after(
+            self.RECORDING_TIMER_MS, self._tick_recording_timer
+        )
+
+    def _start_recording_timer(self) -> None:
+        self._recording_started_at = time.monotonic()
+        self._update_recording_timer_labels()
+        if self._record_timer_after_id is None:
+            self._record_timer_after_id = self.after(
+                self.RECORDING_TIMER_MS, self._tick_recording_timer
+            )
+
+    def _stop_recording_timer(self) -> None:
+        if self._record_timer_after_id is not None:
+            try:
+                self.after_cancel(self._record_timer_after_id)
+            except tk.TclError:
+                pass
+            self._record_timer_after_id = None
+        self._recording_started_at = None
+        self._update_recording_timer_labels()
+
+    def _blink_recording_indicator(self) -> None:
+        self._rec_blink_after_id = None
+        if self._closing or self.recorder is None:
+            self._rec_blink_on = True
+            self._update_rec_overlay()
+            return
+        self._rec_blink_on = not self._rec_blink_on
+        self._update_rec_overlay()
+        self._update_detection_status()
+        self._rec_blink_after_id = self.after(self.REC_BLINK_MS, self._blink_recording_indicator)
+
+    def _start_recording_blink(self) -> None:
+        self._rec_blink_on = True
+        self._update_rec_overlay()
+        if self._rec_blink_after_id is None:
+            self._rec_blink_after_id = self.after(self.REC_BLINK_MS, self._blink_recording_indicator)
+
+    def _stop_recording_blink(self) -> None:
+        if self._rec_blink_after_id is not None:
+            try:
+                self.after_cancel(self._rec_blink_after_id)
+            except tk.TclError:
+                pass
+            self._rec_blink_after_id = None
+        self._rec_blink_on = True
+        self._update_rec_overlay()
+
     def _update_detection_status(self) -> None:
         if self.detector is None:
             detection_text = "● Detection: Unavailable"
@@ -609,16 +861,22 @@ class Dashboard(tk.Tk):
                 else theme.TEXT_MUTED
             ),
         )
+        self._update_face_count_overlay()
 
         if self.recorder is None:
             self.recording_status_label.configure(
                 text="○ Recording: Idle", fg=theme.TEXT_MUTED
             )
+            self.recording_timer_status_label.configure(fg=theme.TEXT_MUTED)
+            self.recording_timer_label.configure(fg=theme.TEXT_MUTED)
         else:
             mode = "Tracked" if self._recording_tracked else "Original"
+            dot = "●" if self._rec_blink_on else "○"
             self.recording_status_label.configure(
-                text=f"● Recording: {mode}", fg=theme.RECORD_RED
+                text=f"{dot} Recording: {mode}", fg=theme.RECORD_RED
             )
+            self.recording_timer_status_label.configure(fg=theme.RECORD_RED)
+            self.recording_timer_label.configure(fg=theme.RECORD_RED)
 
     def _set_message(self, text: str, error: bool = False) -> None:
         if self._message_after_id is not None:
@@ -663,6 +921,12 @@ class Dashboard(tk.Tk):
         )
         theme.set_button_enabled(self.stop_recording_button, recording)
         theme.set_button_enabled(self.gallery_button, True)
+        theme.set_button_enabled(self.refresh_cameras_button, not recording)
+
+        self.camera_combo.configure(state="disabled" if recording else "readonly")
+        self.preview_mode_combo.configure(
+            state="readonly" if detector_ready else "disabled"
+        )
 
         toggle_state = (
             "disabled" if (recording or not detector_ready) else "normal"
@@ -674,7 +938,7 @@ class Dashboard(tk.Tk):
 
         if detector_ready:
             self.detection_hint.configure(
-                text="Draw green boxes around detected faces",
+                text="Draw green boxes around detected faces. Preview mode controls display.",
                 fg=theme.TEXT_MUTED,
             )
         else:
@@ -688,10 +952,19 @@ class Dashboard(tk.Tk):
         if self.detector is None:
             self.detection_var.set(False)
             return
-        if not self.detection_var.get():
+        if not self.detection_var.get() and self.preview_mode_var.get() != "tracked":
             self._face_count = 0
             if self._current_frame is not None:
                 self._display_frame(self._current_frame)
+        self._update_detection_status()
+
+    def _on_preview_mode_change(self, _event: object = None) -> None:
+        if self.detector is None:
+            self.preview_mode_var.set("original")
+        if self._current_frame is not None:
+            show_tracked = self.preview_mode_var.get() == "tracked" and self.detector is not None
+            frame = self._tracked_frame if (show_tracked and self._tracked_frame is not None) else self._current_frame
+            self._display_frame(frame)
         self._update_detection_status()
 
     def _take_photo(self, tracked: bool) -> None:
@@ -718,6 +991,7 @@ class Dashboard(tk.Tk):
 
         label = "tracked" if tracked else "original"
         self._set_message(f"Saved {label} photo: {path.name}")
+        self._refresh_gallery()
 
     def _recording_fps(self) -> float:
         try:
@@ -766,6 +1040,8 @@ class Dashboard(tk.Tk):
         self._detection_before_recording = previous_detection
         self.recorder = recorder
         self._recording_tracked = tracked
+        self._start_recording_timer()
+        self._start_recording_blink()
         self._refresh_controls()
         self._update_rec_overlay()
         self._update_detection_status()
@@ -781,6 +1057,8 @@ class Dashboard(tk.Tk):
         was_tracked = self._recording_tracked
         self.recorder = None
         self._recording_tracked = False
+        self._stop_recording_timer()
+        self._stop_recording_blink()
 
         path = None
         try:
@@ -799,6 +1077,8 @@ class Dashboard(tk.Tk):
         if show_message and path is not None:
             label = "tracked" if was_tracked else "original"
             self._set_message(f"Saved {label} recording: {path.name}")
+        if path is not None:
+            self._refresh_gallery()
 
     def _open_gallery(self) -> None:
         if self._gallery is not None:
@@ -807,11 +1087,23 @@ class Dashboard(tk.Tk):
                     self._gallery.deiconify()
                     self._gallery.lift()
                     self._gallery.focus_force()
+                    self._gallery.refresh()
                     return
             except tk.TclError:
                 pass
             self._gallery = None
         self._gallery = GalleryWindow(self)
+
+    def _refresh_gallery(self) -> None:
+        if self._gallery is None:
+            return
+        try:
+            if self._gallery.winfo_exists():
+                self._gallery.refresh()
+            else:
+                self._gallery = None
+        except tk.TclError:
+            self._gallery = None
 
     def _on_close(self) -> None:
         if self._closing:
@@ -822,6 +1114,8 @@ class Dashboard(tk.Tk):
             self._after_id,
             self._reconnect_id,
             self._message_after_id,
+            self._record_timer_after_id,
+            self._rec_blink_after_id,
         ):
             if after_id is not None:
                 try:
@@ -831,6 +1125,8 @@ class Dashboard(tk.Tk):
         self._after_id = None
         self._reconnect_id = None
         self._message_after_id = None
+        self._record_timer_after_id = None
+        self._rec_blink_after_id = None
 
         try:
             self._stop_recording(show_message=False)
@@ -909,10 +1205,16 @@ class GalleryWindow(tk.Toplevel):
         actions = tk.Frame(header, bg=theme.BG)
         actions.grid(row=0, column=1, sticky="e")
         theme.make_button(
-            actions, "Refresh", self._populate, kind="teal"
+            actions, "Open Photos Folder", self._open_photos_folder, kind="neutral", height=40
         ).pack(side="left", padx=(0, 8))
         theme.make_button(
-            actions, "Close", self._on_close, kind="neutral"
+            actions, "Open Recordings Folder", self._open_recordings_folder, kind="neutral", height=40
+        ).pack(side="left", padx=(0, 8))
+        theme.make_button(
+            actions, "Refresh", self.refresh, kind="teal", height=40
+        ).pack(side="left", padx=(0, 8))
+        theme.make_button(
+            actions, "Close", self._on_close, kind="neutral", height=40
         ).pack(side="left")
 
         body = tk.Frame(self, bg=theme.BG)
@@ -1060,6 +1362,7 @@ class GalleryWindow(tk.Toplevel):
             "Open Recording",
             self._open_selected_recording,
             kind="blue",
+            height=42,
         ).pack(fill="x")
 
     # ----------------------------------------------------------------- content
@@ -1096,9 +1399,18 @@ class GalleryWindow(tk.Toplevel):
         files.sort(key=self._mtime, reverse=True)
         return files
 
+    def refresh(self) -> None:
+        self._populate()
+
     def _populate(self) -> None:
         self._populate_photos()
         self._populate_recordings()
+
+    def _open_photos_folder(self) -> None:
+        self._open_path(PHOTOS_DIR)
+
+    def _open_recordings_folder(self) -> None:
+        self._open_path(RECORDINGS_DIR)
 
     def _populate_photos(self) -> None:
         for child in self._photos_grid.winfo_children():
